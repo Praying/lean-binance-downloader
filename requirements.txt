@@ -1,0 +1,6 @@
+# Core dependencies
+requests>=2.31.0
+
+# Development dependencies
+pytest>=7.4.0
+pytest-cov>=4.1.0

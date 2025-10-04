@@ -1,0 +1,5 @@
+{
+    "data_dir": "/home/user/lean-data",
+    "rate_limit_delay": 0.1,
+    "log_level": "INFO"
+}
