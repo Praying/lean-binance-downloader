@@ -1,18 +1,32 @@
 """
 Quote Data Generator for QuantConnect LEAN
 
-Generates Quote data files from Trade data to satisfy LEAN's data requirements.
-For crypto markets without separate bid/ask historical data, uses trade prices
-for both bid and ask.
+Generates Quote files from Trade files so LEAN's crypto subscriptions find both
+tick types. Historical Binance data only provides OHLCV trade bars, so bid and
+ask use the same prices and sizes are zero.
+
+Quote and trade files share the same layout rules because they come from
+:mod:`binance_lean.lean_data`.
 """
 
-import zipfile
-from pathlib import Path
-from typing import Optional
 import logging
+import zipfile
+from datetime import date
+from pathlib import Path
+from typing import List, Optional
 
-from .constants import Resolution, Market, LEAN_ASSET_CLASSES, DEFAULT_DATA_DIR
 from .config import get_config
+from .constants import Market, Resolution
+from .lean_data import (
+    LeanSymbol,
+    convert_trade_line_to_quote_line,
+    generate_data_directory,
+    generate_data_file,
+    parse_minute_archive_day,
+    read_lean_archive_lines,
+    resolve_lean_symbol,
+    write_lean_archive,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -22,12 +36,12 @@ class QuoteDataGenerator:
     """
     Generate Quote data from Trade data for QuantConnect LEAN.
 
-    LEAN attempts to load both Trade and Quote data for crypto symbols.
-    Since historical crypto spot/futures data typically only includes trade data (OHLCV),
-    we generate synthetic quote data using trade prices for both bid and ask.
+    LEAN requests both Trade and Quote data for crypto symbols. This generator
+    reads existing trade archives and writes the matching quote archives.
 
-    Quote format: Time, Bid_Open, Bid_High, Bid_Low, Bid_Close, Last_Bid_Size,
-                  Ask_Open, Ask_High, Ask_Low, Ask_Close, Last_Ask_Size
+    Quote format:
+    ``Time,BidOpen,BidHigh,BidLow,BidClose,LastBidSize,
+    AskOpen,AskHigh,AskLow,AskClose,LastAskSize``
     """
 
     def __init__(
@@ -38,20 +52,12 @@ class QuoteDataGenerator:
         """
         Initialize quote generator
 
-        Configuration priority:
-        1. Explicit parameters
-        2. lean.json (if found)
-        3. ~/.binance-lean-config
-        4. Environment variables
-        5. Default values
-
         Args:
             data_dir: Root data directory (None = use config system)
             market: Market type (SPOT, FUTURES_USD, or FUTURES_COIN)
         """
         config = get_config()
 
-        # Use explicit value or fall back to configuration
         self.data_dir = Path(data_dir if data_dir is not None else config.get_data_dir())
         self.market = market
 
@@ -63,84 +69,161 @@ class QuoteDataGenerator:
         resolution: Resolution,
     ) -> bool:
         """
-        Generate quote data file from existing trade data file
+        Generate quote data from existing trade data.
 
         Args:
-            symbol: Trading pair (lowercase, e.g., 'btcusdt')
+            symbol: Binance symbol, case-insensitive (for example ``btcusdt``
+                or ``ADAUSD_PERP``)
             resolution: Resolution enum (MINUTE, HOUR, DAILY)
 
         Returns:
-            True if successful, False otherwise
+            True if every quote archive was written, False otherwise
         """
-        symbol = symbol.lower()
-        asset_class = LEAN_ASSET_CLASSES[self.market]
+        lean_symbol = resolve_lean_symbol(symbol, self.market)
 
-        # Paths
-        data_path = self.data_dir / asset_class / "binance" / resolution.value
-        trade_zip_path = data_path / f"{symbol}_trade.zip"
-        quote_zip_path = data_path / f"{symbol}_quote.zip"
+        if resolution is Resolution.MINUTE:
+            return self._generate_minute_quotes(lean_symbol)
 
-        if not trade_zip_path.exists():
-            logger.error(f"Trade file not found: {trade_zip_path}")
+        return self._generate_single_quote_file(lean_symbol, resolution)
+
+    def _generate_single_quote_file(
+        self,
+        lean_symbol: LeanSymbol,
+        resolution: Resolution,
+    ) -> bool:
+        """Generate the single quote archive used by hour and daily data."""
+        trade_file = generate_data_file(
+            data_dir=self.data_dir,
+            market=self.market,
+            resolution=resolution,
+            lean_symbol=lean_symbol,
+            day=None,
+            tick_type="trade",
+        )
+
+        if not trade_file.path.exists():
+            logger.error(f"Trade file not found: {trade_file.path}")
             return False
 
-        logger.info(f"Generating quote data for {symbol} ({resolution.value})")
+        logger.info(f"Generating quote data for {lean_symbol.ticker} ({resolution.value})")
 
         try:
-            # Read trade data
-            with zipfile.ZipFile(trade_zip_path, "r") as trade_zip:
-                csv_files = [f for f in trade_zip.namelist() if f.endswith(".csv")]
-                if not csv_files:
-                    logger.error(f"No CSV file found in {trade_zip_path}")
-                    return False
-
-                csv_filename = csv_files[0]
-
-                with trade_zip.open(csv_filename) as trade_csv:
-                    trade_lines = trade_csv.read().decode("utf-8").strip().split("\n")
-
-            # Convert trade data to quote data
-            quote_lines = []
-            for line in trade_lines:
-                parts = line.split(",")
-                if len(parts) != 6:
-                    logger.warning(f"Unexpected line format: {line}")
-                    continue
-
-                time_str = parts[0]
-                open_price = parts[1]
-                high_price = parts[2]
-                low_price = parts[3]
-                close_price = parts[4]
-                # volume = parts[5]  # Not used in quote data
-
-                # Quote format: Time, Bid_Open, Bid_High, Bid_Low, Bid_Close, Last_Bid_Size,
-                #               Ask_Open, Ask_High, Ask_Low, Ask_Close, Last_Ask_Size
-                # Use trade prices for both bid and ask (no spread)
-                quote_line = (
-                    f"{time_str},{open_price},{high_price},{low_price},{close_price},0,"
-                    f"{open_price},{high_price},{low_price},{close_price},0"
-                )
-                quote_lines.append(quote_line)
-
-            # Create quote ZIP file
-            with zipfile.ZipFile(quote_zip_path, "w", zipfile.ZIP_DEFLATED) as quote_zip:
-                quote_csv_content = "\n".join(quote_lines)
-                quote_zip.writestr(csv_filename, quote_csv_content)
-
-            # Verify file was created
-            if quote_zip_path.exists():
-                size_mb = quote_zip_path.stat().st_size / (1024 * 1024)
-                logger.info(
-                    f"Created: {quote_zip_path} ({size_mb:.2f} MB, {len(quote_lines)} bars)"
-                )
-                return True
-            else:
+            trade_lines = read_lean_archive_lines(trade_file.path, trade_file.entry_name)
+            quote_lines = self._convert_trade_lines(trade_lines)
+            if not quote_lines:
+                logger.error(f"No usable trade lines in {trade_file.path}")
                 return False
 
-        except Exception as e:
-            logger.error(f"Error generating quote data: {e}")
+            quote_file = generate_data_file(
+                data_dir=self.data_dir,
+                market=self.market,
+                resolution=resolution,
+                lean_symbol=lean_symbol,
+                day=None,
+                tick_type="quote",
+            )
+            write_lean_archive(quote_file, quote_lines)
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            logger.error(f"Error generating quote data: {error}")
             return False
+
+        size_mb = quote_file.path.stat().st_size / (1024 * 1024)
+        logger.info(
+            f"Created: {quote_file.path} "
+            f"(entry {quote_file.entry_name}, {len(quote_lines)} bars, {size_mb:.2f} MB)"
+        )
+        return True
+
+    def _generate_minute_quotes(self, lean_symbol: LeanSymbol) -> bool:
+        """Generate one quote archive per UTC day of minute trade data."""
+        trade_directory = generate_data_directory(
+            data_dir=self.data_dir,
+            market=self.market,
+            resolution=Resolution.MINUTE,
+            lean_symbol=lean_symbol,
+        )
+
+        if not trade_directory.exists():
+            logger.error(f"Trade directory not found: {trade_directory}")
+            return False
+
+        trade_archives_by_day = {}
+        for trade_archive in sorted(trade_directory.glob("*_trade.zip")):
+            day = parse_minute_archive_day(trade_archive)
+            if day is None:
+                logger.debug(f"Ignoring archive with an unexpected name: {trade_archive}")
+                continue
+            trade_archives_by_day[day] = trade_archive
+
+        if not trade_archives_by_day:
+            logger.error(f"No minute trade archives found in {trade_directory}")
+            return False
+
+        logger.info(
+            f"Generating minute quote data for {lean_symbol.ticker} "
+            f"from {len(trade_archives_by_day)} archive(s)"
+        )
+
+        generated_all = True
+        for day in sorted(trade_archives_by_day):
+            trade_archive = trade_archives_by_day[day]
+            if not self._generate_minute_quote_file(lean_symbol, day, trade_archive):
+                generated_all = False
+
+        return generated_all
+
+    def _generate_minute_quote_file(
+        self,
+        lean_symbol: LeanSymbol,
+        day: date,
+        trade_archive: Path,
+    ) -> bool:
+        """Generate one day of minute quote data."""
+        trade_file = generate_data_file(
+            data_dir=self.data_dir,
+            market=self.market,
+            resolution=Resolution.MINUTE,
+            lean_symbol=lean_symbol,
+            day=day,
+            tick_type="trade",
+        )
+
+        try:
+            trade_lines = read_lean_archive_lines(trade_archive, trade_file.entry_name)
+            quote_lines = self._convert_trade_lines(trade_lines)
+            if not quote_lines:
+                logger.error(f"No usable trade lines in {trade_archive}")
+                return False
+
+            quote_file = generate_data_file(
+                data_dir=self.data_dir,
+                market=self.market,
+                resolution=Resolution.MINUTE,
+                lean_symbol=lean_symbol,
+                day=day,
+                tick_type="quote",
+            )
+            write_lean_archive(quote_file, quote_lines)
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            logger.error(f"Error generating quote data for {trade_archive}: {error}")
+            return False
+
+        logger.info(
+            f"Created: {quote_file.path} "
+            f"(entry {quote_file.entry_name}, {len(quote_lines)} bars)"
+        )
+        return True
+
+    @staticmethod
+    def _convert_trade_lines(trade_lines: List[str]) -> List[str]:
+        """Convert trade CSV lines into quote CSV lines, skipping malformed ones."""
+        quote_lines = []
+        for trade_line in trade_lines:
+            try:
+                quote_lines.append(convert_trade_line_to_quote_line(trade_line))
+            except ValueError as error:
+                logger.warning(f"Skipping malformed trade line: {error}")
+        return quote_lines
 
     def generate_multiple(
         self,
@@ -148,10 +231,10 @@ class QuoteDataGenerator:
         resolution: Resolution,
     ) -> dict:
         """
-        Generate quote data for multiple symbols
+        Generate quote data for multiple symbols.
 
         Args:
-            symbols: List of symbol names (e.g., ['btcusdt', 'ethusdt'])
+            symbols: List of symbol names (for example ``["btcusdt", "ethusdt"]``)
             resolution: Resolution enum
 
         Returns:
@@ -171,10 +254,10 @@ class QuoteDataGenerator:
         resolutions: Optional[list] = None,
     ) -> dict:
         """
-        Generate quote data for a symbol across multiple resolutions
+        Generate quote data for a symbol across multiple resolutions.
 
         Args:
-            symbol: Trading pair (lowercase, e.g., 'btcusdt')
+            symbol: Binance symbol, case-insensitive
             resolutions: List of Resolution enums (default: all resolutions)
 
         Returns:

@@ -61,10 +61,10 @@ download_symbol(
 ```
 
 **Parameters:**
-- `symbol` (str): Trading pair (e.g., "BTCUSDT", "ETHUSDT")
-- `resolution` (Resolution): `Resolution.MINUTE`, `Resolution.HOUR`, or `Resolution.DAILY`
-- `start_date` (datetime): Start date for data
-- `end_date` (datetime, optional): End date. Defaults to current time.
+- `symbol` (str): Binance symbol (e.g., "BTCUSDT"). Coin-M futures accept either the Binance API symbol (`BTCUSD_PERP`) or the LEAN ticker (`BTCUSD`).
+- `resolution` (Resolution): `Resolution.MINUTE`, `Resolution.HOUR`, or `Resolution.DAILY`. Minute data is written as one ZIP per UTC day; hour and daily data use one ZIP per symbol.
+- `start_date` (datetime): Start date for data. Naive datetimes are treated as UTC.
+- `end_date` (datetime, optional): End date. Naive datetimes are treated as UTC. Defaults to current time.
 
 **Returns:** `bool` - True if successful, False otherwise
 
@@ -171,8 +171,11 @@ generate_quote_from_trade(
 ```
 
 **Parameters:**
-- `symbol` (str): Symbol name (lowercase, e.g., "btcusdt")
+- `symbol` (str): Binance symbol, case-insensitive (e.g., "btcusdt" or "BTCUSD_PERP")
 - `resolution` (Resolution): Data resolution
+
+Quote files use the same LEAN layout as trade files, including per-day
+minute archives and crypto-futures expiration tags.
 
 **Returns:** `bool` - True if successful, False otherwise
 
@@ -200,7 +203,7 @@ generate_multiple(
 ```
 
 **Parameters:**
-- `symbols` (List[str]): List of symbol names (lowercase)
+- `symbols` (List[str]): List of symbol names (case-insensitive)
 - `resolution` (Resolution): Data resolution
 
 **Returns:** `Dict[str, bool]` - Dictionary mapping symbols to success status
@@ -227,7 +230,7 @@ generate_all_resolutions(
 ```
 
 **Parameters:**
-- `symbol` (str): Symbol name (lowercase)
+- `symbol` (str): Binance symbol, case-insensitive
 - `resolutions` (List[Resolution], optional): List of resolutions. Defaults to all resolutions.
 
 **Returns:** `Dict[Resolution, bool]` - Dictionary mapping resolutions to success status

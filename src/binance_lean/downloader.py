@@ -1,45 +1,57 @@
 """
 Binance Data Downloader for QuantConnect LEAN
 
-Downloads cryptocurrency data from Binance API and saves in LEAN format.
-Supports Spot and Futures markets.
+Downloads cryptocurrency data from the Binance API and writes it in the exact
+layout LEAN expects on disk. Supports Spot, USD-M Futures, and Coin-M Futures.
 """
 
-import requests
-from datetime import datetime, timedelta
-import zipfile
-import time
-from pathlib import Path
-from typing import List, Optional
 import logging
+import time
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
-from .constants import (
-    Resolution,
-    Market,
-    BINANCE_INTERVALS,
-    BINANCE_ENDPOINTS,
-    LEAN_ASSET_CLASSES,
-    RATE_LIMIT_DELAY,
-    MAX_KLINES_PER_REQUEST,
-    DEFAULT_DATA_DIR,
-)
+import requests
+
 from .config import get_config
+from .constants import (
+    BINANCE_ENDPOINTS,
+    BINANCE_INTERVALS,
+    MAX_KLINES_PER_REQUEST,
+    Market,
+    Resolution,
+)
+from .lean_data import (
+    LeanDataFile,
+    LeanSymbol,
+    ensure_utc,
+    format_trade_line,
+    generate_data_file,
+    resolve_lean_symbol,
+    timestamp_milliseconds_to_utc,
+    write_lean_archive,
+)
 
 
 logger = logging.getLogger(__name__)
+
+UTC = timezone.utc
 
 
 class BinanceLeanDownloader:
     """
     Download Binance cryptocurrency data in QuantConnect LEAN format.
 
-    Supports:
-    - Spot markets (crypto/)
-    - USD-M Futures (cryptofuture/)
-    - Coin-M Futures (cryptofuture/)
+    Output layout (mirrors LEAN's ``LeanData`` naming rules):
 
-    Data format: YYYYMMDD HH:MM,Open,High,Low,Close,Volume
-    File structure: data/{asset_class}/binance/{resolution}/{symbol}_trade.zip
+    * Hour/Daily: ``{asset_class}/binance/{resolution}/{ticker}_trade.zip``
+    * Minute: ``{asset_class}/binance/minute/{ticker}/YYYYMMDD_trade.zip``
+    * Crypto futures entries carry a contract tag: ``ticker_trade_perp.csv`` for
+      perpetuals and ``ticker_trade_YYYYMM.csv`` for dated contracts
+
+    ``asset_class`` is ``crypto`` for Spot and ``cryptofuture`` for Futures.
+    Timestamps are UTC. Minute bars use milliseconds since UTC midnight; hour
+    and daily bars use ``YYYYMMDD HH:MM``.
     """
 
     def __init__(
@@ -65,7 +77,6 @@ class BinanceLeanDownloader:
         """
         config = get_config()
 
-        # Use explicit values or fall back to configuration
         self.data_dir = Path(data_dir if data_dir is not None else config.get_data_dir())
         self.market = market
         self.rate_limit_delay = (
@@ -83,44 +94,54 @@ class BinanceLeanDownloader:
         end_date: Optional[datetime] = None,
     ) -> bool:
         """
-        Download and save symbol data in LEAN format
+        Download and save symbol data in LEAN format.
 
         Args:
-            symbol: Trading pair (e.g., 'BTCUSDT' for spot, 'BTCUSDT' for futures)
+            symbol: Binance symbol, for example ``BTCUSDT`` or ``ADAUSD_PERP``
             resolution: Resolution enum (MINUTE, HOUR, DAILY)
-            start_date: Start date for data
-            end_date: End date for data (default: now)
+            start_date: Start date for data. Naive values are treated as UTC.
+            end_date: End date for data (default: now). Naive values are treated as UTC.
 
         Returns:
-            True if successful, False otherwise
+            True if at least one file was written, False otherwise
         """
-        if end_date is None:
-            end_date = datetime.now()
+        lean_symbol = resolve_lean_symbol(symbol, self.market)
+        start_utc = ensure_utc(start_date)
+        end_utc = ensure_utc(end_date) if end_date is not None else datetime.now(tz=UTC)
 
-        logger.info(f"Downloading {symbol} - {resolution.value} - {self.market.value}")
-        logger.info(f"From: {start_date.strftime('%Y-%m-%d')} To: {end_date.strftime('%Y-%m-%d')}")
-
-        # Download data from Binance API
-        klines = self._fetch_klines(symbol, resolution, start_date, end_date)
-
-        if not klines:
-            logger.error(f"No data retrieved for {symbol}")
+        if start_utc >= end_utc:
+            logger.error(
+                f"Start date {start_utc.isoformat()} must be before end date {end_utc.isoformat()}"
+            )
             return False
 
-        logger.info(f"Downloaded {len(klines)} candles")
+        logger.info(f"Downloading {lean_symbol.binance_symbol} - {resolution.value} - {self.market.value}")
+        logger.info(f"From: {start_utc:%Y-%m-%d %H:%M} UTC To: {end_utc:%Y-%m-%d %H:%M} UTC")
 
-        # Convert to LEAN CSV format
-        lean_data = self._convert_to_lean_format(klines)
+        klines = self._fetch_klines(lean_symbol.binance_symbol, resolution, start_utc, end_utc)
+        if not klines:
+            logger.error(f"No data retrieved for {lean_symbol.binance_symbol}")
+            return False
 
-        # Save to ZIP file
-        success = self._save_to_zip(symbol.lower(), resolution, lean_data)
+        trade_files = self._build_trade_files(lean_symbol, resolution, klines)
+        if not trade_files:
+            logger.error(
+                f"No closed {resolution.value} bars available for {lean_symbol.binance_symbol}"
+            )
+            return False
 
-        if success:
-            logger.info(f"Successfully saved {symbol} {resolution.value} data")
-        else:
-            logger.error(f"Failed to save {symbol} {resolution.value} data")
+        total_bars = sum(len(lines) for _, lines in trade_files)
+        logger.info(f"Downloaded {total_bars} bars across {len(trade_files)} archive(s)")
 
-        return success
+        for data_file, lines in trade_files:
+            write_lean_archive(data_file, lines)
+            size_mb = data_file.path.stat().st_size / (1024 * 1024)
+            logger.info(
+                f"Saved: {data_file.path} "
+                f"(entry {data_file.entry_name}, {len(lines)} bars, {size_mb:.2f} MB)"
+            )
+
+        return True
 
     def _fetch_klines(
         self,
@@ -130,163 +151,131 @@ class BinanceLeanDownloader:
         end_date: datetime,
     ) -> List[List]:
         """
-        Fetch klines from Binance API with pagination
+        Fetch klines from the Binance API with pagination.
 
-        Args:
-            symbol: Trading pair
-            resolution: Resolution enum
-            start_date: Start datetime
-            end_date: End datetime
-
-        Returns:
-            List of kline data (each kline is a list of values)
+        Returns raw Binance klines sorted by open time. Duplicates and
+        still-forming candles are removed later when the files are built.
         """
         interval = BINANCE_INTERVALS[resolution]
-        all_klines = []
+        start_time_milliseconds = int(ensure_utc(start_date).timestamp() * 1000)
+        end_time_milliseconds = int(ensure_utc(end_date).timestamp() * 1000)
+        all_klines: List[List] = []
 
-        current_start = start_date
+        current_start_milliseconds = start_time_milliseconds
         batch_count = 0
 
-        while current_start < end_date:
+        while current_start_milliseconds < end_time_milliseconds:
             batch_count += 1
 
             params = {
                 "symbol": symbol,
                 "interval": interval,
-                "startTime": int(current_start.timestamp() * 1000),
-                "endTime": int(end_date.timestamp() * 1000),
+                "startTime": current_start_milliseconds,
+                "endTime": end_time_milliseconds,
                 "limit": MAX_KLINES_PER_REQUEST,
             }
 
             try:
                 response = requests.get(self.api_url, params=params, timeout=30)
                 response.raise_for_status()
-
                 klines = response.json()
-
-                if not klines:
-                    break
-
-                all_klines.extend(klines)
-
-                # Update start time for next batch
-                last_timestamp = klines[-1][0]
-                current_start = datetime.fromtimestamp(
-                    last_timestamp / 1000
-                ) + timedelta(milliseconds=1)
-
-                logger.debug(
-                    f"Batch {batch_count}: {len(klines)} candles (Total: {len(all_klines)})"
-                )
-
-                # Rate limiting
-                time.sleep(self.rate_limit_delay)
-
-            except requests.exceptions.RequestException as e:
-                logger.error(f"API Error: {e}")
+            except requests.exceptions.RequestException as error:
+                logger.error(f"API Error: {error}")
                 break
+            except ValueError as error:
+                logger.error(f"Invalid API response: {error}")
+                break
+
+            if not klines:
+                break
+
+            all_klines.extend(klines)
+
+            last_open_time_milliseconds = int(klines[-1][0])
+            current_start_milliseconds = last_open_time_milliseconds + 1
+
+            logger.debug(
+                f"Batch {batch_count}: {len(klines)} candles (Total: {len(all_klines)})"
+            )
+
+            if len(klines) < MAX_KLINES_PER_REQUEST:
+                break
+
+            time.sleep(self.rate_limit_delay)
 
         return all_klines
 
-    def _convert_to_lean_format(self, klines: List[List]) -> List[str]:
+    def _build_trade_files(
+        self,
+        lean_symbol: LeanSymbol,
+        resolution: Resolution,
+        klines: List[List],
+    ) -> List[Tuple[LeanDataFile, List[str]]]:
         """
-        Convert Binance klines to LEAN CSV format
+        Group klines into the LEAN archives that will hold them.
 
-        Binance kline format:
-        [
-            Open time (ms),
-            Open,
-            High,
-            Low,
-            Close,
-            Volume,
-            Close time,
-            Quote asset volume,
-            Number of trades,
-            Taker buy base volume,
-            Taker buy quote volume,
-            Ignore
+        Minute data is grouped by UTC day because LEAN expects one archive per
+        day. Hour and daily data produce a single archive per symbol.
+        """
+        completed_klines = self._select_completed_klines(klines)
+        lines_by_day: Dict[Optional[date], List[str]] = {}
+
+        for kline in completed_klines:
+            bar_time = timestamp_milliseconds_to_utc(int(kline[0]))
+            line = self._format_kline(kline, resolution)
+            day_key = bar_time.date() if resolution is Resolution.MINUTE else None
+            lines_by_day.setdefault(day_key, []).append(line)
+
+        ordered_days = sorted(
+            lines_by_day,
+            key=lambda value: date.min if value is None else value,
+        )
+
+        trade_files: List[Tuple[LeanDataFile, List[str]]] = []
+        for day in ordered_days:
+            data_file = generate_data_file(
+                data_dir=self.data_dir,
+                market=self.market,
+                resolution=resolution,
+                lean_symbol=lean_symbol,
+                day=day,
+                tick_type="trade",
+            )
+            trade_files.append((data_file, lines_by_day[day]))
+
+        return trade_files
+
+    @staticmethod
+    def _select_completed_klines(klines: List[List]) -> List[List]:
+        """Drop duplicates and candles whose close time is still in the future."""
+        now_milliseconds = int(datetime.now(tz=UTC).timestamp() * 1000)
+        klines_by_open_time = {int(kline[0]): kline for kline in klines}
+
+        return [
+            klines_by_open_time[open_time]
+            for open_time in sorted(klines_by_open_time)
+            if int(klines_by_open_time[open_time][6]) <= now_milliseconds
         ]
 
-        LEAN format: YYYYMMDD HH:MM,Open,High,Low,Close,Volume
+    def _format_kline(self, kline: List, resolution: Resolution) -> str:
+        """Convert one Binance kline into a LEAN TradeBar CSV line."""
+        bar_time = timestamp_milliseconds_to_utc(int(kline[0]))
+        return format_trade_line(
+            bar_time=bar_time,
+            resolution=resolution,
+            open_price=kline[1],
+            high_price=kline[2],
+            low_price=kline[3],
+            close_price=kline[4],
+            volume=kline[5],
+        )
 
-        Args:
-            klines: List of kline arrays from Binance
-
-        Returns:
-            List of LEAN-formatted CSV lines
+    def _convert_to_lean_format(self, klines: List[List], resolution: Resolution) -> List[str]:
         """
-        lean_lines = []
-
-        for kline in klines:
-            timestamp_ms = kline[0]
-            open_price = float(kline[1])
-            high = float(kline[2])
-            low = float(kline[3])
-            close = float(kline[4])
-            volume = float(kline[5])
-
-            # Convert timestamp to datetime
-            dt = datetime.fromtimestamp(timestamp_ms / 1000)
-
-            # LEAN timestamp format
-            lean_timestamp = dt.strftime("%Y%m%d %H:%M")
-
-            # Create CSV line
-            line = f"{lean_timestamp},{open_price},{high},{low},{close},{volume}"
-            lean_lines.append(line)
-
-        return lean_lines
-
-    def _save_to_zip(
-        self, symbol: str, resolution: Resolution, lean_data: List[str]
-    ) -> bool:
+        Convert Binance klines to LEAN CSV lines. Kept as a small, pure helper
+        so the time and number formatting can be inspected without I/O.
         """
-        Save data to ZIP file in LEAN directory structure
-
-        Directory structure:
-        - Spot: data/crypto/binance/{resolution}/{symbol}_trade.zip
-        - Futures: data/cryptofuture/binance/{resolution}/{symbol}_trade.zip
-
-        Inside ZIP: {symbol}.csv
-
-        Args:
-            symbol: Symbol name (lowercase)
-            resolution: Resolution enum
-            lean_data: List of LEAN-formatted CSV lines
-
-        Returns:
-            True if successful, False otherwise
-        """
-        # Determine asset class directory
-        asset_class = LEAN_ASSET_CLASSES[self.market]
-
-        # Create directory structure
-        output_dir = self.data_dir / asset_class / "binance" / resolution.value
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        # Output file paths
-        zip_filename = f"{symbol}_trade.zip"
-        zip_path = output_dir / zip_filename
-        csv_filename = f"{symbol}.csv"
-
-        try:
-            # Create ZIP file
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                csv_content = "\n".join(lean_data)
-                zf.writestr(csv_filename, csv_content)
-
-            # Verify file was created
-            if zip_path.exists():
-                size_mb = zip_path.stat().st_size / (1024 * 1024)
-                logger.info(f"Saved: {zip_path} ({size_mb:.2f} MB)")
-                return True
-            else:
-                return False
-
-        except Exception as e:
-            logger.error(f"Error saving ZIP: {e}")
-            return False
+        return [self._format_kline(kline, resolution) for kline in klines]
 
     def download_multiple(
         self,
@@ -295,7 +284,7 @@ class BinanceLeanDownloader:
         end_date: Optional[datetime] = None,
     ) -> dict:
         """
-        Download multiple symbols with different start dates
+        Download multiple symbols with different start dates.
 
         Args:
             symbols: List of (symbol, start_date) tuples

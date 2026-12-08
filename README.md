@@ -155,42 +155,60 @@ coin_futures_downloader.download_symbol(
 
 ## Data Format
 
+Files follow QuantConnect LEAN's `LeanData` layout, so a LEAN backtest can read
+them without conversion. Timestamps are UTC and CSV files have no header.
+
 ### Directory Structure
 
 ```
 data/
-├── crypto/                    # Spot market data
+├── crypto/                       # Spot market
 │   └── binance/
 │       ├── minute/
-│       │   ├── btcusdt_trade.zip
-│       │   └── btcusdt_quote.zip
+│       │   └── btcusdt/
+│       │       ├── 20240101_trade.zip
+│       │       └── 20240101_quote.zip
 │       ├── hour/
 │       │   ├── btcusdt_trade.zip
 │       │   └── btcusdt_quote.zip
 │       └── daily/
 │           ├── btcusdt_trade.zip
 │           └── btcusdt_quote.zip
-└── cryptofuture/              # Futures market data
+└── cryptofuture/                 # USD-M and Coin-M futures
     └── binance/
+        ├── minute/
+        │   └── btcusdt/
+        │       └── 20240101_trade.zip
         └── hour/
             ├── btcusdt_trade.zip
             └── btcusdt_quote.zip
 ```
 
+Resolution-specific rules:
+
+| Resolution | ZIP location | ZIP name | CSV entry |
+|---|---|---|---|
+| `minute` | `.../minute/<ticker>/` | `YYYYMMDD_trade.zip` (one per UTC day) | `YYYYMMDD_<ticker>_minute_trade.csv` |
+| `hour` | `.../hour/` | `<ticker>_trade.zip` | `<ticker>.csv` (spot) |
+| `daily` | `.../daily/` | `<ticker>_trade.zip` | `<ticker>.csv` (spot) |
+
 ### Trade Data Format
 
-Each `_trade.zip` file contains a CSV with the following format:
+Hour and daily rows use `YYYYMMDD HH:MM`; minute rows use milliseconds since
+UTC midnight, which is what LEAN's minute reader expects:
 
 ```csv
+# hour / daily
 20180501 00:00,9009.11,9019.71,8904.99,8938.01,1707.447469
 20180501 01:00,8938.5,9014.99,8938.01,8975.02,1265.039689
+
+# minute (1,800,000 ms = 00:30 UTC)
+1800000,9009.11,9019.71,8904.99,8938.01,1707.447469
 ```
 
 **Columns**: `Time, Open, High, Low, Close, Volume`
 
 ### Quote Data Format
-
-Each `_quote.zip` file contains a CSV with bid/ask data:
 
 ```csv
 20180501 00:00,9009.11,9019.71,8904.99,8938.01,0,9009.11,9019.71,8904.99,8938.01,0
@@ -198,7 +216,28 @@ Each `_quote.zip` file contains a CSV with bid/ask data:
 
 **Columns**: `Time, Bid_Open, Bid_High, Bid_Low, Bid_Close, Last_Bid_Size, Ask_Open, Ask_High, Ask_Low, Ask_Close, Last_Ask_Size`
 
-> **Note**: For historical crypto data, bid and ask prices are identical to trade prices since separate bid/ask data is not available.
+Quote rows use the same time column as trade rows for their resolution
+(`YYYYMMDD HH:MM` for hour/daily, milliseconds since UTC midnight for minute).
+Bid and ask prices use the trade OHLC because Binance does not publish
+historical bid/ask bars for these markets. Sizes are written as `0`.
+
+### Crypto Futures Entry Names
+
+LEAN separates contract series by a contract tag in the CSV entry name:
+`perp` for perpetual contracts and `YYYYMM` for dated contracts.
+
+| Binance API symbol | LEAN ticker | Hour/daily entry |
+|---|---|---|
+| `BTCUSDT` | `btcusdt` | `btcusdt_trade_perp.csv` |
+| `BTCUSDT_240927` (delivery 2024-09-27) | `btcusdt` | `btcusdt_trade_202409.csv` |
+| `BTCUSD_PERP` (Coin-M) | `btcusd` | `btcusd_trade_perp.csv` |
+
+For minute futures data the same tag goes at the end of the per-day entry, for
+example `20240101_btcusdt_minute_trade_perp.csv`.
+
+Pass either the Binance API symbol (`BTCUSD_PERP`) or the LEAN ticker
+(`BTCUSD`) for Coin-M futures; the downloader maps it to the right API symbol
+and the right LEAN file name.
 
 ## Why Generate Quote Data?
 

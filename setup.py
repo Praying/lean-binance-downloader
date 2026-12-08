@@ -11,7 +11,7 @@ long_description = readme_file.read_text(encoding="utf-8") if readme_file.exists
 
 setup(
     name="binance-lean-data-downloader",
-    version="1.0.0",
+    version="1.1.0",
     author="Gui",
     author_email="",
     description="Download Binance cryptocurrency data in QuantConnect LEAN format",
